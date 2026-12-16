@@ -31,6 +31,7 @@ import org.apache.activemq.artemis.core.persistence.OperationContext;
 import org.apache.activemq.artemis.core.persistence.StorageManager;
 import org.apache.activemq.artemis.core.persistence.impl.journal.OperationContextImpl;
 import org.apache.activemq.artemis.core.server.LargeServerMessage;
+import org.apache.activemq.artemis.utils.ByteUtil;
 import org.apache.activemq.artemis.utils.DataConstants;
 import org.apache.activemq.artemis.utils.Env;
 import org.slf4j.Logger;
@@ -52,6 +53,35 @@ public class PageReadWriter {
    private static final int HEADER_AND_TRAILER_SIZE = DataConstants.SIZE_INT + 2;
    private static final int MINIMUM_MSG_PERSISTENT_SIZE = HEADER_AND_TRAILER_SIZE;
    private static final int MIN_CHUNK_SIZE = Env.osPageSize();
+
+   /**
+    * System property for the size of the reads issued while reading a page file, e.g. {@code 64K} or {@code 1M}.
+    * Defaults to the OS page size. On network file systems such as NFS with {@code actimeo=0} every read causes a
+    * round trip to the server, so larger reads make reading pages much faster.
+    */
+   public static final String READ_CHUNK_SIZE_PROPERTY = PageReadWriter.class.getName() + ".readChunkSize";
+
+   private static final int READ_CHUNK_SIZE = parseReadChunkSize(System.getProperty(READ_CHUNK_SIZE_PROPERTY));
+
+   static int parseReadChunkSize(String value) {
+      if (value == null || value.isBlank()) {
+         return MIN_CHUNK_SIZE;
+      }
+      final long size;
+      try {
+         size = ByteUtil.convertTextBytes(value.trim());
+      } catch (IllegalArgumentException e) {
+         logger.warn("Invalid value {} for {}, using {} bytes", value, READ_CHUNK_SIZE_PROPERTY, MIN_CHUNK_SIZE);
+         return MIN_CHUNK_SIZE;
+      }
+      final int chunkSize = (int) Math.min(Integer.MAX_VALUE / 2, Math.max(MIN_CHUNK_SIZE, size));
+      logger.info("Reading page files in chunks of {} bytes ({}={})", chunkSize, READ_CHUNK_SIZE_PROPERTY, value);
+      return chunkSize;
+   }
+
+   public static int getReadChunkSize() {
+      return READ_CHUNK_SIZE;
+   }
 
    public interface SuspectFileCallback {
       void onSuspect(String fileName, int position, int msgNumber);
@@ -126,6 +156,19 @@ public class PageReadWriter {
                                              PageRecordFilter skipRecord,
                                              SuspectFileCallback suspectFileCallback,
                                              ReadCallback readCallback) throws Exception {
+      return readFromSequentialFile(storage, storeName, fileFactory, file, pageId, messages, skipRecord, suspectFileCallback, readCallback, READ_CHUNK_SIZE);
+   }
+
+   static int readFromSequentialFile(StorageManager storage,
+                                     SimpleString storeName,
+                                     SequentialFileFactory fileFactory,
+                                     SequentialFile file,
+                                     long pageId,
+                                     Consumer<PagedMessage> messages,
+                                     PageRecordFilter skipRecord,
+                                     SuspectFileCallback suspectFileCallback,
+                                     ReadCallback readCallback,
+                                     int chunkSize) throws Exception {
       final int fileSize = (int) file.size();
       file.position(0);
       int processedBytes = 0;
@@ -138,7 +181,7 @@ public class PageReadWriter {
          int remainingBytes = fileSize - processedBytes;
 
          if (remainingBytes >= MINIMUM_MSG_PERSISTENT_SIZE) {
-            fileBuffer = fileFactory.newBuffer(Math.min(remainingBytes, MIN_CHUNK_SIZE));
+            fileBuffer = fileFactory.newBuffer(Math.min(remainingBytes, chunkSize));
             //the wrapper is reused to avoid unnecessary allocations
             fileBufferWrapper = wrapWhole(fileBuffer);
             //no content is being added yet
@@ -148,7 +191,7 @@ public class PageReadWriter {
 
                final ByteBuffer oldFileBuffer = fileBuffer;
 
-               fileBuffer = readIntoFileBufferIfNecessary(fileFactory, file, fileBuffer, MINIMUM_MSG_PERSISTENT_SIZE, false);
+               fileBuffer = readIntoFileBufferIfNecessary(fileFactory, file, fileBuffer, MINIMUM_MSG_PERSISTENT_SIZE, false, chunkSize);
 
                //change wrapper if fileBuffer has changed
                if (fileBuffer != oldFileBuffer) {
@@ -164,7 +207,7 @@ public class PageReadWriter {
                   if (nextPosition <= fileSize) {
 
                      final ByteBuffer currentFileBuffer = fileBuffer;
-                     fileBuffer = readIntoFileBufferIfNecessary(fileFactory, file, fileBuffer, encodedSize + 1, false);
+                     fileBuffer = readIntoFileBufferIfNecessary(fileFactory, file, fileBuffer, encodedSize + 1, false, chunkSize);
                      //change wrapper if fileBuffer has changed
                      if (fileBuffer != currentFileBuffer) {
                         fileBufferWrapper = wrapWhole(fileBuffer);
@@ -255,7 +298,7 @@ public class PageReadWriter {
       }
    }
 
-   private static ByteBuffer readIntoFileBufferIfNecessary(SequentialFileFactory fileFactory, SequentialFile file, ByteBuffer fileBuffer, int requiredBytes, boolean direct) throws Exception {
+   private static ByteBuffer readIntoFileBufferIfNecessary(SequentialFileFactory fileFactory, SequentialFile file, ByteBuffer fileBuffer, int requiredBytes, boolean direct, int chunkSize) throws Exception {
 
       final int remaining = fileBuffer.remaining();
 
@@ -286,22 +329,22 @@ public class PageReadWriter {
             fileBuffer.position(0);
 
          } else {
-            fileBuffer = allocateAndReadIntoFileBuffer(fileFactory, file, fileBuffer, requiredBytes, direct);
+            fileBuffer = allocateAndReadIntoFileBuffer(fileFactory, file, fileBuffer, requiredBytes, direct, chunkSize);
          }
       }
       return fileBuffer;
    }
 
 
-   private static ByteBuffer allocateAndReadIntoFileBuffer(SequentialFileFactory fileFactory, SequentialFile file, ByteBuffer fileBuffer, int requiredBytes, boolean direct) throws Exception {
+   private static ByteBuffer allocateAndReadIntoFileBuffer(SequentialFileFactory fileFactory, SequentialFile file, ByteBuffer fileBuffer, int requiredBytes, boolean direct, int chunkSize) throws Exception {
       ByteBuffer newFileBuffer;
 
       if (direct) {
-         newFileBuffer = fileFactory.allocateDirectBuffer(Math.max(requiredBytes, MIN_CHUNK_SIZE));
+         newFileBuffer = fileFactory.allocateDirectBuffer(Math.max(requiredBytes, chunkSize));
          newFileBuffer.put(fileBuffer);
          fileFactory.releaseDirectBuffer(fileBuffer);
       } else {
-         newFileBuffer = fileFactory.newBuffer(Math.max(requiredBytes, MIN_CHUNK_SIZE));
+         newFileBuffer = fileFactory.newBuffer(Math.max(requiredBytes, chunkSize));
          newFileBuffer.put(fileBuffer);
          fileFactory.releaseBuffer(fileBuffer);
       }
